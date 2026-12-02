@@ -1,0 +1,9 @@
+{
+  "name": "pds-diary",
+  "private": true,
+  "scripts": {
+    "db": "docker compose up -d --wait db",
+    "dev": "npm --prefix frontend run dev --",
+    "backend": "cd backend && java -jar build/libs/pds-diary-0.1.0.jar \"--spring.config.import=optional:file:../.env[.properties]\""
+  }
+}

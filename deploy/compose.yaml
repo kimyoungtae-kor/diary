@@ -1,0 +1,51 @@
+name: pds-diary-prod
+
+services:
+  web:
+    build:
+      context: ..
+    image: pds-diary-web:local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PDS_PORT: "4193"
+      PDS_DB_URL: jdbc:mariadb://db:3306/pds_diary
+      PDS_DB_USER: ${PDS_DB_USER:-pds_diary}
+      PDS_DB_PASSWORD: ${PDS_DB_PASSWORD:?Set PDS_DB_PASSWORD in deploy/.env}
+    networks:
+      proxy:
+        aliases:
+          - pds-diary-web
+      database:
+
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: pds_diary
+      MARIADB_USER: ${PDS_DB_USER:-pds_diary}
+      MARIADB_PASSWORD: ${PDS_DB_PASSWORD:?Set PDS_DB_PASSWORD in deploy/.env}
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+      MARIADB_ROOT_HOST: localhost
+    volumes:
+      - diary-db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - database
+
+networks:
+  proxy:
+    external: true
+    name: ${PDS_PROXY_NETWORK:-pet-curation_pet_internal}
+  database:
+    internal: true
+
+volumes:
+  diary-db:

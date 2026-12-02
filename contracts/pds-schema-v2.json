@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 2,
+  "name": "PDS Diary",
+  "database": {
+    "engine": "MariaDB Server 11.4 (InnoDB)",
+    "defaultDatabase": "pds_diary at 127.0.0.1:3307",
+    "charset": "utf8mb4",
+    "collation": "utf8mb4_nopad_bin",
+    "schemaSource": "backend/src/main/resources/schema.sql",
+    "timeStorage": "All DATETIME(6) values represent UTC, truncated to microseconds. The API serializes them as ISO 8601 UTC timestamps.",
+    "calendarDates": "DATE fields contain calendar dates without an offset, represented as YYYY-MM-DD in the API.",
+    "displayTimezone": "Asia/Seoul",
+    "durationUnit": "whole minutes",
+    "dateRange": "1000-01-01 through 9999-12-31 inclusive; actual instants in the same UTC year range"
+  },
+  "tables": {
+    "plans": {
+      "columns": {
+        "id": "BIGINT AUTO_INCREMENT PRIMARY KEY",
+        "title": "VARCHAR(120) NOT NULL",
+        "start_date": "DATE NOT NULL",
+        "end_date": "DATE NOT NULL",
+        "priority": "VARCHAR(6) NOT NULL",
+        "success_criteria": "VARCHAR(1000) NOT NULL",
+        "estimated_minutes": "INT NOT NULL",
+        "version": "INT NOT NULL",
+        "created_at": "DATETIME(6) NOT NULL",
+        "updated_at": "DATETIME(6) NOT NULL"
+      },
+      "checks": ["end_date >= start_date", "priority IN (HIGH, MEDIUM, LOW)", "estimated_minutes >= 0", "version > 0"]
+    },
+    "plan_revisions": {
+      "columns": {
+        "plan_id": "BIGINT NOT NULL",
+        "version": "INT NOT NULL",
+        "title": "VARCHAR(120) NOT NULL",
+        "start_date": "DATE NOT NULL",
+        "end_date": "DATE NOT NULL",
+        "priority": "VARCHAR(6) NOT NULL",
+        "success_criteria": "VARCHAR(1000) NOT NULL",
+        "estimated_minutes": "INT NOT NULL",
+        "created_at": "DATETIME(6) NOT NULL"
+      },
+      "primaryKey": ["plan_id", "version"],
+      "foreignKeys": { "plan_id": "plans.id" },
+      "checks": ["version > 0"]
+    },
+    "tasks": {
+      "columns": {
+        "id": "BIGINT AUTO_INCREMENT PRIMARY KEY",
+        "plan_id": "BIGINT NOT NULL",
+        "title": "VARCHAR(120) NOT NULL",
+        "notes": "VARCHAR(3000) NOT NULL",
+        "due_date": "DATE NOT NULL",
+        "priority": "VARCHAR(6) NOT NULL",
+        "estimated_minutes": "INT NOT NULL",
+        "status": "VARCHAR(12) NOT NULL",
+        "completion_cycle": "INT NOT NULL",
+        "created_at": "DATETIME(6) NOT NULL",
+        "updated_at": "DATETIME(6) NOT NULL",
+        "deleted_at": "DATETIME(6) NULL"
+      },
+      "foreignKeys": { "plan_id": "plans.id" },
+      "indexes": { "tasks_by_plan": ["plan_id", "deleted_at", "due_date", "id"] },
+      "checks": ["priority IN (HIGH, MEDIUM, LOW)", "estimated_minutes >= 0", "status IN (IN_PROGRESS, COMPLETED)", "completion_cycle > 0"]
+    },
+    "task_tags": {
+      "columns": {
+        "task_id": "BIGINT NOT NULL",
+        "tag": "VARCHAR(32) NOT NULL",
+        "position_index": "INT NOT NULL"
+      },
+      "primaryKey": ["task_id", "tag"],
+      "foreignKeys": { "task_id": "tasks.id" },
+      "uniqueKeys": [["task_id", "position_index"]]
+    },
+    "execution_logs": {
+      "columns": {
+        "id": "BIGINT AUTO_INCREMENT PRIMARY KEY",
+        "task_id": "BIGINT NOT NULL",
+        "started_at": "DATETIME(6) NOT NULL",
+        "ended_at": "DATETIME(6) NOT NULL",
+        "actual_minutes": "INT NOT NULL",
+        "blocker": "VARCHAR(1500) NOT NULL",
+        "created_at": "DATETIME(6) NOT NULL"
+      },
+      "foreignKeys": { "task_id": "tasks.id" },
+      "indexes": { "execution_logs_by_task": ["task_id", "started_at", "id"] },
+      "checks": ["actual_minutes >= 0", "ended_at >= started_at"]
+    },
+    "task_completions": {
+      "columns": {
+        "id": "BIGINT AUTO_INCREMENT PRIMARY KEY",
+        "task_id": "BIGINT NOT NULL",
+        "completion_cycle": "INT NOT NULL",
+        "request_key": "VARCHAR(80) NOT NULL",
+        "completed_at": "DATETIME(6) NOT NULL"
+      },
+      "foreignKeys": { "task_id": "tasks.id" },
+      "uniqueKeys": [["task_id", "completion_cycle"], ["task_id", "request_key"]]
+    },
+    "reviews": {
+      "columns": {
+        "id": "BIGINT AUTO_INCREMENT PRIMARY KEY",
+        "plan_id": "BIGINT NOT NULL",
+        "from_date": "DATE NULL",
+        "to_date": "DATE NULL",
+        "reflection": "VARCHAR(3000) NOT NULL",
+        "improvement": "VARCHAR(500) NOT NULL",
+        "created_at": "DATETIME(6) NOT NULL"
+      },
+      "foreignKeys": { "plan_id": "plans.id" },
+      "indexes": { "reviews_by_plan": ["plan_id", "id"] },
+      "checks": ["from_date or to_date may be null; otherwise from_date <= to_date"]
+    },
+    "review_followups": {
+      "columns": {
+        "review_id": "BIGINT PRIMARY KEY",
+        "plan_id": "BIGINT NOT NULL UNIQUE",
+        "improvement": "VARCHAR(500) NOT NULL",
+        "created_at": "DATETIME(6) NOT NULL"
+      },
+      "foreignKeys": { "review_id": "reviews.id", "plan_id": "plans.id" }
+    }
+  },
+  "rules": {
+    "planRevision": "Create and update append a full revision in the same transaction as the current plan. Version 1 always remains readable.",
+    "taskOrder": ["due_date ascending", "priority HIGH then MEDIUM then LOW", "id ascending"],
+    "tagRules": "At most 12 tags, case-insensitive duplicate removal while retaining the first spelling and ordered position.",
+    "executionValidation": "Start at or before end; actual minutes may account for breaks and cannot exceed the number of whole elapsed minutes between start and end. Execution writes do not alter plan or estimate fields.",
+    "completion": "For a given task and completion cycle, a row lock and unique keys protect one completion event. Reopen returns the task to IN_PROGRESS and increments the cycle. Old request keys replay without changing status, and a new request with an outdated cycle is rejected.",
+    "reviewScope": "Selected plan and tasks with deleted_at NULL; optional from/to filter includes matching task due dates. All execution logs of those tasks contribute regardless of execution date.",
+    "planned": "Count of scoped tasks",
+    "completed": "Count of scoped tasks with current status COMPLETED",
+    "overdue": "Count of scoped tasks with current status IN_PROGRESS and due_date earlier than today in Asia/Seoul",
+    "blocked": "Count of distinct scoped tasks with at least one nonblank blocker in an execution log",
+    "estimatedMinutes": "Sum of scoped task estimated_minutes",
+    "actualMinutes": "Sum of actual_minutes in all execution logs for scoped tasks",
+    "differenceMinutes": "Actual minutes minus estimated minutes; an empty scope gives zero values",
+    "followup": "A saved review can create one linked followup plan. Its improvement is retained with the link and returned on the new plan.",
+    "deletion": "Tasks with deleted_at set are hidden from task lists, execution lists and summaries. Deleted rows and their historical records remain in a full export.",
+    "export": "One UTF-8 JSON attachment includes all eight persistent data sets. Derived summary counts and recommendations are recomputed when requested.",
+    "recommendations": "A deterministic rule set proposes steps from overdue records, blocked tasks or recurring tags, and positive execution time overruns. Recommendations have a metric key leading to evidence and are not stored automatically."
+  }
+}
