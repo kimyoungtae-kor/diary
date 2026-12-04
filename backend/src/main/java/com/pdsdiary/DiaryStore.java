@@ -27,18 +27,32 @@ import org.springframework.stereotype.Repository;
 class DiaryStore {
     private static final String PLANS = """
         SELECT p.*, f.review_id AS source_review_id, f.improvement AS carried_improvement
-          FROM plans p LEFT JOIN review_followups f ON f.plan_id = p.id
+          FROM plans p
+          LEFT JOIN (review_followups f
+              JOIN reviews source_review ON source_review.id = f.review_id
+              JOIN plans source_plan ON source_plan.id = source_review.plan_id)
+            ON f.plan_id = p.id AND source_plan.owner_user_id = p.owner_user_id
         """;
-    private static final String TASKS = "SELECT t.* FROM tasks t";
+    private static final String TASKS = "SELECT t.* FROM tasks t JOIN plans p ON p.id = t.plan_id";
     private static final String TASK_ORDER = """
         ORDER BY t.due_date, CASE t.priority WHEN 'HIGH' THEN 0 WHEN 'MEDIUM' THEN 1 ELSE 2 END, t.id
         """;
     private static final String EXECUTIONS = """
-        SELECT e.*, t.title AS task_title FROM execution_logs e JOIN tasks t ON t.id = e.task_id
+        SELECT e.*, t.title AS task_title FROM execution_logs e
+          JOIN tasks t ON t.id = e.task_id JOIN plans p ON p.id = t.plan_id
         """;
     private static final String REVIEWS = """
         SELECT r.*, f.plan_id AS followup_plan_id
-          FROM reviews r LEFT JOIN review_followups f ON f.review_id = r.id
+          FROM reviews r JOIN plans p ON p.id = r.plan_id
+          LEFT JOIN (review_followups f JOIN plans next_plan ON next_plan.id = f.plan_id)
+            ON f.review_id = r.id AND next_plan.owner_user_id = p.owner_user_id
+        """;
+    private static final String REVISIONS = """
+        SELECT r.* FROM plan_revisions r JOIN plans p ON p.id = r.plan_id WHERE p.owner_user_id = ?
+        """;
+    private static final String TAGS = """
+        SELECT g.* FROM task_tags g JOIN tasks t ON t.id = g.task_id
+          JOIN plans p ON p.id = t.plan_id WHERE p.owner_user_id = ?
         """;
 
     private final JdbcTemplate db;
@@ -47,166 +61,222 @@ class DiaryStore {
 
     boolean healthy() { return Integer.valueOf(1).equals(db.queryForObject("SELECT 1", Integer.class)); }
 
-    List<Plan> plans() { return db.query(PLANS + "ORDER BY p.start_date DESC, p.id DESC", DiaryStore::planRow); }
-
-    Optional<Plan> plan(long id) {
-        return first(PLANS + "WHERE p.id = ?", DiaryStore::planRow, id);
+    List<Plan> plans(long ownerId) {
+        return db.query(PLANS + "WHERE p.owner_user_id = ? ORDER BY p.start_date DESC, p.id DESC",
+            DiaryStore::planRow, ownerId);
     }
 
-    boolean lockPlan(long id) { return lockRow("SELECT id FROM plans WHERE id = ? FOR UPDATE", id); }
+    Optional<Plan> plan(long ownerId, long id) {
+        return first(PLANS + "WHERE p.owner_user_id = ? AND p.id = ?", DiaryStore::planRow, ownerId, id);
+    }
 
-    long insertPlan(PlanInput input, Instant now) {
+    boolean lockPlan(long ownerId, long id) {
+        return lockRow("SELECT id FROM plans WHERE owner_user_id = ? AND id = ? FOR UPDATE", ownerId, id);
+    }
+
+    long insertPlan(long ownerId, PlanInput input, Instant now) {
         return insert("""
-            INSERT INTO plans (title, start_date, end_date, priority, success_criteria,
+            INSERT INTO plans (owner_user_id, title, start_date, end_date, priority, success_criteria,
                                estimated_minutes, version, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-            """, input.title().strip(), input.startDate(), input.endDate(), input.priority().name(),
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """, ownerId, input.title().strip(), input.startDate(), input.endDate(), input.priority().name(),
             input.successCriteria().strip(), input.estimatedMinutes(), utc(now), utc(now));
     }
 
-    void updatePlan(long id, int version, PlanInput input, Instant now) {
+    void updatePlan(long ownerId, long id, int version, PlanInput input, Instant now) {
         db.update("""
             UPDATE plans SET title = ?, start_date = ?, end_date = ?, priority = ?,
-                success_criteria = ?, estimated_minutes = ?, version = ?, updated_at = ? WHERE id = ?
+                success_criteria = ?, estimated_minutes = ?, version = ?, updated_at = ?
+              WHERE owner_user_id = ? AND id = ?
             """, input.title().strip(), input.startDate(), input.endDate(), input.priority().name(),
-            input.successCriteria().strip(), input.estimatedMinutes(), version, utc(now), id);
+            input.successCriteria().strip(), input.estimatedMinutes(), version, utc(now), ownerId, id);
     }
 
-    void addRevision(long id) {
+    void addRevision(long ownerId, long id) {
         db.update("""
             INSERT INTO plan_revisions (plan_id, version, title, start_date, end_date, priority,
                                         success_criteria, estimated_minutes, created_at)
             SELECT id, version, title, start_date, end_date, priority,
-                   success_criteria, estimated_minutes, updated_at FROM plans WHERE id = ?
-            """, id);
+                   success_criteria, estimated_minutes, updated_at
+              FROM plans WHERE owner_user_id = ? AND id = ?
+            """, ownerId, id);
     }
 
-    List<Revision> revisions(Long id) {
-        String columns = "SELECT * FROM plan_revisions";
-        return id == null ? db.query(columns + " ORDER BY plan_id, version", DiaryStore::revisionRow)
-            : db.query(columns + " WHERE plan_id = ? ORDER BY version", DiaryStore::revisionRow, id);
+    List<Revision> revisions(long ownerId, Long id) {
+        return id == null ? db.query(REVISIONS + "ORDER BY r.plan_id, r.version", DiaryStore::revisionRow, ownerId)
+            : db.query(REVISIONS + "AND r.plan_id = ? ORDER BY r.version", DiaryStore::revisionRow, ownerId, id);
     }
 
-    List<Task> tasks(long planId) {
-        List<Task> rows = db.query(TASKS + " WHERE t.plan_id = ? AND t.deleted_at IS NULL " + TASK_ORDER,
-            DiaryStore::taskRow, planId);
-        List<Tag> tags = db.query("""
-            SELECT g.* FROM task_tags g JOIN tasks t ON t.id = g.task_id
-             WHERE t.plan_id = ? AND t.deleted_at IS NULL ORDER BY g.task_id, g.position_index
-            """, DiaryStore::tagRow, planId);
+    List<Task> tasks(long ownerId, long planId) {
+        List<Task> rows = db.query(TASKS + " WHERE p.owner_user_id = ? AND t.plan_id = ? AND t.deleted_at IS NULL "
+            + TASK_ORDER, DiaryStore::taskRow, ownerId, planId);
+        List<Tag> tags = db.query(TAGS + """
+            AND t.plan_id = ? AND t.deleted_at IS NULL ORDER BY g.task_id, g.position_index
+            """, DiaryStore::tagRow, ownerId, planId);
         return addTags(rows, tags);
     }
 
-    Optional<Task> task(long id) {
-        return first(TASKS + " WHERE t.id = ? AND t.deleted_at IS NULL", DiaryStore::taskRow, id)
+    Optional<Task> task(long ownerId, long id) {
+        return first(TASKS + " WHERE p.owner_user_id = ? AND t.id = ? AND t.deleted_at IS NULL",
+            DiaryStore::taskRow, ownerId, id)
             .map(row -> withTags(row, db.queryForList("""
-                SELECT tag FROM task_tags WHERE task_id = ? ORDER BY position_index
-                """, String.class, id)));
+                SELECT g.tag FROM task_tags g JOIN tasks t ON t.id = g.task_id
+                  JOIN plans p ON p.id = t.plan_id
+                 WHERE p.owner_user_id = ? AND t.id = ? ORDER BY g.position_index
+                """, String.class, ownerId, id)));
     }
 
-    boolean lockTask(long id) {
-        return lockRow("SELECT id FROM tasks WHERE id = ? AND deleted_at IS NULL FOR UPDATE", id);
+    boolean lockTask(long ownerId, long id) {
+        return lockRow("""
+            SELECT t.id FROM tasks t JOIN plans p ON p.id = t.plan_id
+             WHERE p.owner_user_id = ? AND t.id = ? AND t.deleted_at IS NULL FOR UPDATE
+            """, ownerId, id);
     }
 
-    long insertTask(long planId, TaskInput input, List<String> tags, Instant now) {
+    long insertTask(long ownerId, long planId, TaskInput input, List<String> tags, Instant now) {
         long id = insert("""
             INSERT INTO tasks (plan_id, title, notes, due_date, priority, estimated_minutes,
                                status, completion_cycle, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 1, ?, ?)
-            """, planId, input.title().strip(), text(input.notes()), input.dueDate(),
-            input.priority().name(), input.estimatedMinutes(), utc(now), utc(now));
-        replaceTags(id, tags);
+            SELECT p.id, ?, ?, ?, ?, ?, 'IN_PROGRESS', 1, ?, ?
+              FROM plans p WHERE p.owner_user_id = ? AND p.id = ?
+            """, input.title().strip(), text(input.notes()), input.dueDate(),
+            input.priority().name(), input.estimatedMinutes(), utc(now), utc(now), ownerId, planId);
+        replaceTags(ownerId, id, tags);
         return id;
     }
 
-    void updateTask(long taskId, TaskInput input, List<String> tags, Instant now) {
+    void updateTask(long ownerId, long taskId, TaskInput input, List<String> tags, Instant now) {
         db.update("""
-            UPDATE tasks SET title = ?, notes = ?, due_date = ?, priority = ?, estimated_minutes = ?,
-                updated_at = ? WHERE id = ?
+            UPDATE tasks t JOIN plans p ON p.id = t.plan_id
+               SET t.title = ?, t.notes = ?, t.due_date = ?, t.priority = ?, t.estimated_minutes = ?, t.updated_at = ?
+             WHERE p.owner_user_id = ? AND t.id = ?
             """, input.title().strip(), text(input.notes()), input.dueDate(), input.priority().name(),
-            input.estimatedMinutes(), utc(now), taskId);
-        replaceTags(taskId, tags);
+            input.estimatedMinutes(), utc(now), ownerId, taskId);
+        replaceTags(ownerId, taskId, tags);
     }
 
-    void deleteTask(long taskId, Instant now) {
-        db.update("UPDATE tasks SET deleted_at = ?, updated_at = ? WHERE id = ?", utc(now), utc(now), taskId);
+    void deleteTask(long ownerId, long taskId, Instant now) {
+        db.update("""
+            UPDATE tasks t JOIN plans p ON p.id = t.plan_id SET t.deleted_at = ?, t.updated_at = ?
+             WHERE p.owner_user_id = ? AND t.id = ?
+            """, utc(now), utc(now), ownerId, taskId);
     }
 
-    boolean hasCompletionKey(long taskId, String key) {
-        return !db.queryForList("SELECT id FROM task_completions WHERE task_id = ? AND request_key = ?",
-            Long.class, taskId, key).isEmpty();
+    boolean hasCompletionKey(long ownerId, long taskId, String key) {
+        return !db.queryForList("""
+            SELECT c.id FROM task_completions c JOIN tasks t ON t.id = c.task_id
+              JOIN plans p ON p.id = t.plan_id
+             WHERE p.owner_user_id = ? AND t.id = ? AND c.request_key = ?
+            """, Long.class, ownerId, taskId, key).isEmpty();
     }
 
-    void complete(Task task, String key, Instant now) {
+    void complete(long ownerId, Task task, String key, Instant now) {
         db.update("""
             INSERT INTO task_completions (task_id, completion_cycle, request_key, completed_at)
-            VALUES (?, ?, ?, ?)
-            """, task.id(), task.completionCycle(), key, utc(now));
-        db.update("UPDATE tasks SET status = 'COMPLETED', updated_at = ? WHERE id = ?", utc(now), task.id());
-    }
-
-    void reopen(Task task, Instant now) {
+            SELECT t.id, ?, ?, ? FROM tasks t JOIN plans p ON p.id = t.plan_id
+             WHERE p.owner_user_id = ? AND t.id = ?
+            """, task.completionCycle(), key, utc(now), ownerId, task.id());
         db.update("""
-            UPDATE tasks SET status = 'IN_PROGRESS', completion_cycle = completion_cycle + 1,
-                updated_at = ? WHERE id = ?
-            """, utc(now), task.id());
+            UPDATE tasks t JOIN plans p ON p.id = t.plan_id SET t.status = 'COMPLETED', t.updated_at = ?
+             WHERE p.owner_user_id = ? AND t.id = ?
+            """, utc(now), ownerId, task.id());
     }
 
-    long addExecution(long taskId, ExecutionInput input, Instant now) {
+    void reopen(long ownerId, Task task, Instant now) {
+        db.update("""
+            UPDATE tasks t JOIN plans p ON p.id = t.plan_id
+               SET t.status = 'IN_PROGRESS', t.completion_cycle = t.completion_cycle + 1, t.updated_at = ?
+             WHERE p.owner_user_id = ? AND t.id = ?
+            """, utc(now), ownerId, task.id());
+    }
+
+    long addExecution(long ownerId, long taskId, ExecutionInput input, Instant now) {
         return insert("""
             INSERT INTO execution_logs (task_id, started_at, ended_at, actual_minutes, blocker, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """, taskId, utc(input.startedAt()), utc(input.endedAt()), input.actualMinutes(),
-            text(input.blocker()), utc(now));
+            SELECT t.id, ?, ?, ?, ?, ? FROM tasks t JOIN plans p ON p.id = t.plan_id
+             WHERE p.owner_user_id = ? AND t.id = ?
+            """, utc(input.startedAt()), utc(input.endedAt()), input.actualMinutes(),
+            text(input.blocker()), utc(now), ownerId, taskId);
     }
 
-    Optional<Execution> execution(long id) {
-        return first(EXECUTIONS + " WHERE e.id = ?", DiaryStore::executionRow, id);
+    Optional<Execution> execution(long ownerId, long id) {
+        return first(EXECUTIONS + "WHERE p.owner_user_id = ? AND e.id = ?", DiaryStore::executionRow, ownerId, id);
     }
 
-    List<Execution> executions(Long planId) {
+    List<Execution> executions(long ownerId, Long planId) {
+        String scope = EXECUTIONS + "WHERE p.owner_user_id = ?";
         String order = " ORDER BY e.started_at DESC, e.id DESC";
-        return planId == null ? db.query(EXECUTIONS + order, DiaryStore::executionRow)
-            : db.query(EXECUTIONS + " WHERE t.plan_id = ? AND t.deleted_at IS NULL" + order,
-                DiaryStore::executionRow, planId);
+        return planId == null ? db.query(scope + order, DiaryStore::executionRow, ownerId)
+            : db.query(scope + " AND t.plan_id = ? AND t.deleted_at IS NULL" + order,
+                DiaryStore::executionRow, ownerId, planId);
     }
 
-    boolean lockReview(long id) { return lockRow("SELECT id FROM reviews WHERE id = ? FOR UPDATE", id); }
-
-    Optional<Review> review(long id) { return first(REVIEWS + "WHERE r.id = ?", DiaryStore::reviewRow, id); }
-
-    List<Review> reviews(Long planId) {
-        return planId == null ? db.query(REVIEWS + "ORDER BY r.id DESC", DiaryStore::reviewRow)
-            : db.query(REVIEWS + "WHERE r.plan_id = ? ORDER BY r.id DESC", DiaryStore::reviewRow, planId);
+    boolean lockReview(long ownerId, long id) {
+        return lockRow("""
+            SELECT r.id FROM reviews r JOIN plans p ON p.id = r.plan_id
+             WHERE p.owner_user_id = ? AND r.id = ? FOR UPDATE
+            """, ownerId, id);
     }
 
-    long addReview(long planId, ReviewInput input, Instant now) {
+    Optional<Review> review(long ownerId, long id) {
+        return first(REVIEWS + "WHERE p.owner_user_id = ? AND r.id = ?", DiaryStore::reviewRow, ownerId, id);
+    }
+
+    List<Review> reviews(long ownerId, Long planId) {
+        String scope = REVIEWS + "WHERE p.owner_user_id = ?";
+        return planId == null ? db.query(scope + " ORDER BY r.id DESC", DiaryStore::reviewRow, ownerId)
+            : db.query(scope + " AND r.plan_id = ? ORDER BY r.id DESC", DiaryStore::reviewRow, ownerId, planId);
+    }
+
+    long addReview(long ownerId, long planId, ReviewInput input, Instant now) {
         return insert("""
             INSERT INTO reviews (plan_id, from_date, to_date, reflection, improvement, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """, planId, input.fromDate(), input.toDate(), text(input.reflection()), input.improvement().strip(), utc(now));
+            SELECT p.id, ?, ?, ?, ?, ? FROM plans p WHERE p.owner_user_id = ? AND p.id = ?
+            """, input.fromDate(), input.toDate(), text(input.reflection()), input.improvement().strip(), utc(now),
+            ownerId, planId);
     }
 
-    void addFollowup(Review source, long planId, Instant now) {
-        db.update("INSERT INTO review_followups (review_id, plan_id, improvement, created_at) VALUES (?, ?, ?, ?)",
-            source.id(), planId, source.improvement(), utc(now));
+    void addFollowup(long ownerId, Review source, long planId, Instant now) {
+        db.update("""
+            INSERT INTO review_followups (review_id, plan_id, improvement, created_at)
+            SELECT r.id, next_plan.id, ?, ? FROM reviews r
+              JOIN plans source_plan ON source_plan.id = r.plan_id
+              JOIN plans next_plan ON next_plan.id = ?
+             WHERE source_plan.owner_user_id = ? AND next_plan.owner_user_id = ? AND r.id = ?
+            """, source.improvement(), utc(now), planId, ownerId, ownerId, source.id());
     }
 
-    ExportData export(Instant now, String timezone) {
-        List<Tag> tags = db.query("SELECT * FROM task_tags ORDER BY task_id, position_index", DiaryStore::tagRow);
-        return new ExportData(2, now, timezone, plans(), revisions(null),
-            addTags(db.query(TASKS + " ORDER BY t.id", DiaryStore::taskRow), tags), tags, executions(null),
-            db.query("SELECT * FROM task_completions ORDER BY id", (rs, n) -> new Completion(rs.getLong("id"),
-                rs.getLong("task_id"), rs.getInt("completion_cycle"), rs.getString("request_key"), instant(rs, "completed_at"))),
-            reviews(null), db.query("SELECT * FROM review_followups ORDER BY review_id", (rs, n) -> new Followup(
-                rs.getLong("review_id"), rs.getLong("plan_id"), rs.getString("improvement"), instant(rs, "created_at"))));
+    ExportData export(long ownerId, Instant now, String timezone) {
+        List<Tag> tags = db.query(TAGS + "ORDER BY g.task_id, g.position_index", DiaryStore::tagRow, ownerId);
+        List<Task> tasks = db.query(TASKS + " WHERE p.owner_user_id = ? ORDER BY t.id", DiaryStore::taskRow, ownerId);
+        List<Completion> completions = db.query("""
+            SELECT c.* FROM task_completions c JOIN tasks t ON t.id = c.task_id
+              JOIN plans p ON p.id = t.plan_id
+             WHERE p.owner_user_id = ? ORDER BY c.id
+            """, (rs, n) -> new Completion(rs.getLong("id"), rs.getLong("task_id"), rs.getInt("completion_cycle"),
+            rs.getString("request_key"), instant(rs, "completed_at")), ownerId);
+        List<Followup> followups = db.query("""
+            SELECT f.* FROM review_followups f JOIN reviews r ON r.id = f.review_id
+              JOIN plans source_plan ON source_plan.id = r.plan_id
+              JOIN plans next_plan ON next_plan.id = f.plan_id
+             WHERE source_plan.owner_user_id = ? AND next_plan.owner_user_id = ? ORDER BY f.review_id
+            """, (rs, n) -> new Followup(rs.getLong("review_id"), rs.getLong("plan_id"),
+            rs.getString("improvement"), instant(rs, "created_at")), ownerId, ownerId);
+        return new ExportData(2, now, timezone, plans(ownerId), revisions(ownerId, null), addTags(tasks, tags),
+            tags, executions(ownerId, null), completions, reviews(ownerId, null), followups);
     }
 
-    private void replaceTags(long taskId, List<String> tags) {
-        db.update("DELETE FROM task_tags WHERE task_id = ?", taskId);
+    private void replaceTags(long ownerId, long taskId, List<String> tags) {
+        db.update("""
+            DELETE g FROM task_tags g JOIN tasks t ON t.id = g.task_id JOIN plans p ON p.id = t.plan_id
+             WHERE p.owner_user_id = ? AND t.id = ?
+            """, ownerId, taskId);
         for (int position = 0; position < tags.size(); position++) {
-            db.update("INSERT INTO task_tags (task_id, tag, position_index) VALUES (?, ?, ?)",
-                taskId, tags.get(position), position);
+            db.update("""
+                INSERT INTO task_tags (task_id, tag, position_index)
+                SELECT t.id, ?, ? FROM tasks t JOIN plans p ON p.id = t.plan_id
+                 WHERE p.owner_user_id = ? AND t.id = ?
+                """, tags.get(position), position, ownerId, taskId);
         }
     }
 
@@ -226,7 +296,9 @@ class DiaryStore {
         return db.query(sql, mapper, args).stream().findFirst();
     }
 
-    private boolean lockRow(String sql, long id) { return !db.queryForList(sql, Long.class, id).isEmpty(); }
+    private boolean lockRow(String sql, long ownerId, long id) {
+        return !db.queryForList(sql, Long.class, ownerId, id).isEmpty();
+    }
 
     private static Plan planRow(ResultSet rs, int row) throws SQLException {
         return new Plan(rs.getLong("id"), rs.getString("title"), date(rs, "start_date"), date(rs, "end_date"),

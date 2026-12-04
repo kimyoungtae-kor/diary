@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { call, displayDate, displayTime, dateToUtc, kstDate, localMinute, minuteGap, notice, priorities, query, shiftDate, tabs, thisWeek } from './diary.js'
+import AuthGate from './AuthGate.vue'
+import { call as request, displayDate, displayTime, dateToUtc, kstDate, localMinute, minuteGap, priorities, query, resetCsrf, shiftDate, tabs, thisWeek } from './diary.js'
 
 const currentUrl = new URL(window.location.href)
 const initialTab = currentUrl.searchParams.get('tab')
@@ -33,6 +34,13 @@ const form = ref(null)
 const modal = ref(null)
 const reviewInput = ref(null)
 const metricDetail = ref(null)
+const reviewReflection = ref(null)
+const account = ref(null)
+const checkingSession = ref(true)
+const connectionError = ref('')
+const accountMessage = ref('')
+const signingOut = ref(false)
+let accountVersion = 0
 let workspaceRequest = 0
 let taskRequest = 0
 let recapRequest = 0
@@ -79,6 +87,7 @@ const dialogTitle = computed(() => {
   if (current?.kind === 'task') return current.edit ? '할 일 수정' : '할 일 추가'
   if (current?.kind === 'execution') return '실행 기록 추가'
   if (current?.kind === 'delete') return '할 일 삭제'
+  if (current?.kind === 'password') return '비밀번호 변경'
   return ''
 })
 
@@ -89,6 +98,99 @@ function syncUrl() {
   if (activeTab.value === 'plan') url.searchParams.delete('tab')
   else url.searchParams.set('tab', activeTab.value)
   window.history.replaceState({}, '', url)
+}
+
+function clearAccount(message) {
+  ++accountVersion
+  ++workspaceRequest
+  ++taskRequest
+  ++recapRequest
+  resetCsrf()
+  modal.value?.close()
+  account.value = null
+  accountMessage.value = message
+  plans.value = []
+  plan.value = null
+  revisions.value = []
+  tasks.value = []
+  filteredTasks.value = []
+  executions.value = []
+  reviews.value = []
+  summary.value = null
+  drawer.value = null
+  form.value = null
+  pageError.value = ''
+  formError.value = ''
+  status.value = ''
+  loading.value = false
+  refreshingTasks.value = false
+  saving.value = false
+  completionKeys.clear()
+  selectedId.value = ''
+  activeTab.value = 'plan'
+  selectedDay.value = today.value = kstDate()
+  resetPlanState()
+  syncUrl()
+}
+
+async function isSignedOut(error) {
+  if (error.status === 401) return true
+  if (error.status !== 403) return false
+  try { await request('/auth/me') }
+  catch (checkError) { return checkError.status === 401 }
+  return false
+}
+
+async function call(path, method, body) {
+  const version = accountVersion
+  try {
+    const result = await request(path, method, body)
+    if (version !== accountVersion) throw new Error('로그인 상태가 바뀌었습니다.')
+    return result
+  } catch (error) {
+    if (version === accountVersion && await isSignedOut(error) && version === accountVersion) {
+      clearAccount('다시 로그인해 주세요. 로그인 시간이 지났거나 세션이 끝났습니다.')
+    }
+    throw error
+  }
+}
+
+function openAccount(user) {
+  if (!user?.loginId) throw new Error('로그인 상태를 확인할 수 없습니다.')
+  ++accountVersion
+  account.value = user
+  accountMessage.value = ''
+  loadApp()
+}
+
+async function restoreAccount() {
+  checkingSession.value = true
+  connectionError.value = ''
+  try { openAccount(await request('/auth/me')) }
+  catch (error) {
+    if (error.status !== 401) connectionError.value = '로그인 상태를 확인할 수 없습니다. 서버 연결을 확인해 주세요.'
+  } finally { checkingSession.value = false }
+}
+
+async function signOut() {
+  if (signingOut.value || saving.value) return
+  signingOut.value = true
+  try {
+    await request('/auth/logout', 'POST')
+    clearAccount('로그아웃했습니다.')
+  } catch (error) {
+    if (await isSignedOut(error)) clearAccount('로그인 세션이 끝났습니다.')
+    else pageError.value = error.message
+  } finally { signingOut.value = false }
+}
+
+async function changePassword({ currentPassword, newPassword, confirmPassword }) {
+  if (newPassword !== confirmPassword) {
+    formError.value = '새 비밀번호와 확인 값이 일치하지 않습니다.'
+    return
+  }
+  const saved = await mutate(() => call('/auth/password', 'POST', { currentPassword, newPassword }), '', true)
+  if (saved) clearAccount('비밀번호를 변경했습니다. 새 비밀번호로 다시 로그인해 주세요.')
 }
 
 async function refreshWorkspace(id) {
@@ -135,6 +237,7 @@ function resetPlanState() {
 }
 
 async function loadApp() {
+  const version = accountVersion
   loading.value = true
   pageError.value = ''
   try {
@@ -142,8 +245,8 @@ async function loadApp() {
     if (!plans.value.some(item => String(item.id) === selectedId.value)) selectedId.value = String(plans.value[0]?.id ?? '')
     await refreshWorkspace(selectedId.value)
     syncUrl()
-  } catch (error) { pageError.value = error.message }
-  finally { loading.value = false }
+  } catch (error) { if (version === accountVersion) pageError.value = error.message }
+  finally { if (version === accountVersion) loading.value = false }
 }
 
 async function choosePlan(id) {
@@ -163,7 +266,7 @@ function chooseTab(id) {
 
 async function loadTasks() {
   const id = selectedId.value
-  if (!id || loading.value) return
+  if (!account.value || !id || loading.value) return
   const version = ++taskRequest
   const workspace = workspaceRequest
   refreshingTasks.value = true
@@ -185,7 +288,7 @@ watch(filters, (_, __, onCleanup) => {
 async function applyRange() {
   if (reviewRange.value.from && reviewRange.value.to && reviewRange.value.from > reviewRange.value.to) {
     pageError.value = '회고 종료일은 시작일과 같거나 이후여야 합니다.'
-    return
+    return false
   }
   const version = ++recapRequest
   const workspace = workspaceRequest
@@ -196,14 +299,22 @@ async function applyRange() {
     if (version === recapRequest && workspace === workspaceRequest) {
       summary.value = data
       appliedRange.value = range
+      return true
     }
   } catch (error) {
     if (version === recapRequest && workspace === workspaceRequest) pageError.value = error.message
   }
+  return false
+}
+
+async function openTodayObservation() {
+  const day = kstDate()
+  reviewRange.value = { from: day, to: day }
+  if (await applyRange()) reviewReflection.value?.focus()
 }
 
 function showDialog(settings, data) {
-  if (saving.value || drawer.value) return
+  if (saving.value || signingOut.value || drawer.value) return
   formError.value = ''
   form.value = data
   drawer.value = settings
@@ -245,7 +356,8 @@ function setElapsed() {
 }
 
 async function mutate(action, message, insideDialog = false) {
-  if (saving.value) return false
+  if (saving.value || signingOut.value) return false
+  const version = accountVersion
   saving.value = true
   if (insideDialog) formError.value = ''
   pageError.value = ''
@@ -256,21 +368,28 @@ async function mutate(action, message, insideDialog = false) {
     status.value = message
     return true
   } catch (error) {
-    status.value = '저장 실패'
-    if (insideDialog) formError.value = error.message
-    else pageError.value = error.message
+    if (version === accountVersion) {
+      status.value = '저장 실패'
+      if (insideDialog) formError.value = error.message
+      else pageError.value = error.message
+    }
     return false
-  } finally { saving.value = false }
+  } finally { if (version === accountVersion) saving.value = false }
 }
 
 async function refreshAfterSave() {
+  const version = accountVersion
   try { await refreshWorkspace(selectedId.value) }
-  catch (error) { pageError.value = `저장은 완료됐지만 목록을 읽지 못했습니다. ${error.message}` }
+  catch (error) { if (version === accountVersion) pageError.value = `저장은 완료됐지만 목록을 읽지 못했습니다. ${error.message}` }
 }
 
 async function submitDialog() {
   const { kind, edit, id, sourceReview } = drawer.value
   const values = { ...form.value }
+  if (kind === 'password') {
+    await changePassword(values)
+    return
+  }
   if (kind === 'plan') {
     if (sourceReview) values.sourceReviewId = sourceReview.id
     const message = sourceReview ? '개선점을 반영한 다음 계획을 저장했습니다.' : '계획을 저장했습니다.'
@@ -354,10 +473,13 @@ function metricValue(metric) {
   return metric.key === 'differenceMinutes' && number > 0 ? `+${number}` : number
 }
 
-onMounted(loadApp)
+onMounted(restoreAccount)
 </script>
 
 <template>
+  <AuthGate v-if="!account" :checking="checkingSession" :connection-error="connectionError" :message="accountMessage"
+    @signed-in="openAccount" @retry="restoreAccount" />
+  <template v-else>
   <a class="skip" href="#main">본문으로 이동</a>
   <div class="shell">
     <aside class="sidebar" aria-label="다이어리 메뉴">
@@ -382,10 +504,17 @@ onMounted(loadApp)
         <div class="mobile-brand"><span class="notebook-mark" aria-hidden="true"><i></i><i></i><i></i></span>PDS 다이어리</div>
         <span class="header-date">{{ displayDate(today) }}<small>서울</small></span>
         <a href="/api/export" class="mobile-export" download="pds-diary.json" aria-label="전체 기록 내보내기"><span class="download-mark" aria-hidden="true"></span>내보내기</a>
+        <div class="workspace-account">
+          <span :title="account.loginId">{{ account.loginId }}</span>
+          <button class="button outline compact" type="button" :disabled="signingOut || saving"
+            @click="showDialog({ kind: 'password' }, { currentPassword: '', newPassword: '', confirmPassword: '' })">비밀번호 변경</button>
+          <button class="button outline compact" type="button" :disabled="signingOut || saving" @click="signOut">
+            {{ signingOut ? '로그아웃 중…' : '로그아웃' }}
+          </button>
+        </div>
       </header>
 
       <main id="main" tabindex="-1" class="content" :aria-busy="loading">
-        <p class="public-notice"><span aria-hidden="true" class="info-mark">i</span><span>{{ notice }}</span></p>
         <section class="section-heading" aria-labelledby="view-title">
           <div>
             <p class="eyebrow">{{ activeSection.english }}</p>
@@ -536,9 +665,11 @@ onMounted(loadApp)
               </article>
             </section>
             <section class="paper panel review-sheet">
-              <div class="panel-heading"><div><h2>회고 작성</h2><p>다음 계획에서 바꿀 점을 한 줄로 적어 보세요.</p></div></div>
+              <div class="panel-heading"><div><h2>회고 작성</h2><p>다음 계획에서 바꿀 점을 한 줄로 적어 보세요.</p></div>
+                <button class="button outline compact" type="button" :disabled="saving" @click="openTodayObservation">오늘 관찰 기록</button></div>
+              <p v-if="appliedRange.from === today && appliedRange.to === today" class="range-hint">오늘 완료한 할 일 수와 근거를 적고 회고를 저장해 주세요.</p>
               <form class="form" @submit.prevent="saveReview">
-                <label>이번에 돌아볼 점<textarea v-model="reviewDraft.reflection" rows="4" maxlength="3000" placeholder="계획과 달랐던 이유는 무엇인가요?" /></label>
+                <label>이번에 돌아볼 점<textarea ref="reviewReflection" v-model="reviewDraft.reflection" rows="4" maxlength="3000" placeholder="계획과 달랐던 이유는 무엇인가요?" /></label>
                 <label>다음 계획의 개선점<input ref="reviewInput" v-model="reviewDraft.improvement" required maxlength="500" placeholder="다음에 바꿔 볼 한 가지" /></label>
                 <button class="button primary" type="submit" :disabled="saving">회고 저장</button>
               </form>
@@ -581,6 +712,12 @@ onMounted(loadApp)
           <label>실제 소요 시간(분)<input v-model.number="form.actualMinutes" required type="number" min="0" :max="Math.min(executionMinuteGap ?? 525600, 525600)" /></label>
           <label>막힌 이유<textarea v-model="form.blocker" maxlength="1500" rows="3" placeholder="막힌 이유가 없다면 비워 두세요." /></label>
         </template>
+        <template v-else-if="drawer.kind === 'password'">
+          <label>현재 비밀번호<input v-model="form.currentPassword" type="password" autocomplete="current-password" required maxlength="128" autofocus /></label>
+          <label>새 비밀번호<input v-model="form.newPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="128" /></label>
+          <label>새 비밀번호 확인<input v-model="form.confirmPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="128" /></label>
+          <small>변경하면 이 계정의 모든 세션이 종료됩니다.</small>
+        </template>
         <p v-else>‘{{ form.title }}’을 기본 목록과 회고 집계에서 지울까요?</p>
         <p v-if="formError" class="alert" role="alert">{{ formError }}</p>
         <div class="dialog-actions"><button type="button" class="button outline" :disabled="saving" @click="closeDialog">취소</button>
@@ -588,4 +725,5 @@ onMounted(loadApp)
       </form>
     </dialog>
   </div>
+  </template>
 </template>

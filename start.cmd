@@ -13,7 +13,7 @@ pushd "%~dp0backend"
 if errorlevel 1 exit /b 1
 call gradlew.bat --no-daemon bootJar
 if errorlevel 1 goto failed
-if not defined PDS_PORT set "PDS_PORT=4193"
+if not defined PDS_PORT set "PDS_PORT=4197"
 echo PDS Diary: http://127.0.0.1:%PDS_PORT%/
 java -jar "build\libs\pds-diary-0.1.0.jar" "--spring.config.import=optional:file:../.env[.properties]"
 set "pdsExitCode=%ERRORLEVEL%"

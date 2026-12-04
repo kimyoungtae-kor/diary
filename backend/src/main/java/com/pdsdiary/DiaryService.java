@@ -34,54 +34,54 @@ public class DiaryService {
     }
 
     public boolean healthy() { return store.healthy(); }
-    public List<Plan> plans() { return store.plans(); }
+    public List<Plan> plans(long ownerId) { return store.plans(ownerId); }
 
-    public Plan plan(long id) {
-        return store.plan(id).orElseThrow(() -> missing("계획을 찾을 수 없습니다."));
+    public Plan plan(long ownerId, long id) {
+        return store.plan(ownerId, id).orElseThrow(() -> missing("계획을 찾을 수 없습니다."));
     }
 
     @Transactional
-    public Plan createPlan(PlanInput input) {
+    public Plan createPlan(long ownerId, PlanInput input) {
         validateRange(input.startDate(), input.endDate());
         Review source = null;
         if (input.sourceReviewId() != null) {
             long reviewId = input.sourceReviewId();
-            if (!store.lockReview(reviewId)) throw missing("원래 회고를 찾을 수 없습니다.");
-            source = store.review(reviewId).orElseThrow();
+            if (!store.lockReview(ownerId, reviewId)) throw missing("원래 회고를 찾을 수 없습니다.");
+            source = store.review(ownerId, reviewId).orElseThrow();
             if (source.followupPlanId() != null) throw conflict("이 회고는 이미 다음 계획에 반영되어 있습니다.");
         }
         Instant now = clock.instant();
-        long planId = store.insertPlan(input, now);
-        store.addRevision(planId);
-        if (source != null) store.addFollowup(source, planId, now);
-        return plan(planId);
+        long planId = store.insertPlan(ownerId, input, now);
+        store.addRevision(ownerId, planId);
+        if (source != null) store.addFollowup(ownerId, source, planId, now);
+        return plan(ownerId, planId);
     }
 
     @Transactional
-    public Plan updatePlan(long id, PlanInput input) {
+    public Plan updatePlan(long ownerId, long id, PlanInput input) {
         validateRange(input.startDate(), input.endDate());
-        if (!store.lockPlan(id)) throw missing("계획을 찾을 수 없습니다.");
-        Plan previous = plan(id);
+        lockPlan(ownerId, id);
+        Plan previous = plan(ownerId, id);
         if (input.sourceReviewId() != null && !input.sourceReviewId().equals(previous.sourceReviewId())) {
             throw invalid("계획을 만들 때 선택한 회고 연결은 수정할 수 없습니다.");
         }
-        store.updatePlan(id, previous.version() + 1, input, clock.instant());
-        store.addRevision(id);
-        return plan(id);
+        store.updatePlan(ownerId, id, previous.version() + 1, input, clock.instant());
+        store.addRevision(ownerId, id);
+        return plan(ownerId, id);
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public List<Revision> revisions(long planId) {
-        plan(planId);
-        return store.revisions(planId);
+    public List<Revision> revisions(long ownerId, long planId) {
+        plan(ownerId, planId);
+        return store.revisions(ownerId, planId);
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public List<Task> tasks(long planId, String query, TaskStatus status, Priority priority, String tag) {
-        plan(planId);
+    public List<Task> tasks(long ownerId, long planId, String query, TaskStatus status, Priority priority, String tag) {
+        plan(ownerId, planId);
         String q = normalized(query);
         String requiredTag = normalized(tag);
-        return store.tasks(planId).stream()
+        return store.tasks(ownerId, planId).stream()
             .filter(task -> status == null || status == task.status())
             .filter(task -> priority == null || priority == task.priority())
             .filter(task -> requiredTag.isEmpty() || task.tags().stream().anyMatch(t -> normalized(t).equals(requiredTag)))
@@ -91,51 +91,51 @@ public class DiaryService {
     }
 
     @Transactional
-    public Task createTask(long planId, TaskInput input) {
-        plan(planId);
+    public Task createTask(long ownerId, long planId, TaskInput input) {
+        lockPlan(ownerId, planId);
         validateDate(input.dueDate());
-        return task(store.insertTask(planId, input, tags(input.tags()), clock.instant()));
+        return task(ownerId, store.insertTask(ownerId, planId, input, tags(input.tags()), clock.instant()));
     }
 
     @Transactional
-    public Task updateTask(long id, TaskInput input) {
+    public Task updateTask(long ownerId, long id, TaskInput input) {
         validateDate(input.dueDate());
-        lockTask(id);
-        store.updateTask(id, input, tags(input.tags()), clock.instant());
-        return task(id);
+        lockTask(ownerId, id);
+        store.updateTask(ownerId, id, input, tags(input.tags()), clock.instant());
+        return task(ownerId, id);
     }
 
     @Transactional
-    public void deleteTask(long id) {
-        lockTask(id);
-        store.deleteTask(id, clock.instant());
+    public void deleteTask(long ownerId, long id) {
+        lockTask(ownerId, id);
+        store.deleteTask(ownerId, id, clock.instant());
     }
 
     @Transactional
-    public Task complete(long id, CompletionInput input) {
-        lockTask(id);
-        Task task = task(id);
-        if (store.hasCompletionKey(id, input.requestKey())) return task;
+    public Task complete(long ownerId, long id, CompletionInput input) {
+        lockTask(ownerId, id);
+        Task task = task(ownerId, id);
+        if (store.hasCompletionKey(ownerId, id, input.requestKey())) return task;
         checkCycle(task, input.completionCycle());
         if (task.status() == TaskStatus.COMPLETED) return task;
-        store.complete(task, input.requestKey(), clock.instant());
-        return task(id);
+        store.complete(ownerId, task, input.requestKey(), clock.instant());
+        return task(ownerId, id);
     }
 
     @Transactional
-    public Task reopen(long id, ReopenInput input) {
-        lockTask(id);
-        Task task = task(id);
+    public Task reopen(long ownerId, long id, ReopenInput input) {
+        lockTask(ownerId, id);
+        Task task = task(ownerId, id);
         // A retried cancellation in the same cycle observes the already-restored state.
         if (task.status() == TaskStatus.IN_PROGRESS && task.completionCycle() - 1 == input.completionCycle()) return task;
         checkCycle(task, input.completionCycle());
         if (task.status() == TaskStatus.IN_PROGRESS) return task;
-        store.reopen(task, clock.instant());
-        return task(id);
+        store.reopen(ownerId, task, clock.instant());
+        return task(ownerId, id);
     }
 
     @Transactional
-    public Execution addExecution(long taskId, ExecutionInput input) {
+    public Execution addExecution(long ownerId, long taskId, ExecutionInput input) {
         Instant startedAt = input.startedAt();
         Instant endedAt = input.endedAt();
         validateInstant(startedAt);
@@ -144,40 +144,41 @@ public class DiaryService {
         if (span.isNegative() || span.toMinutes() < input.actualMinutes()) {
             throw invalid("종료는 시작 이후여야 하며 실제 시간은 두 시각 사이의 분을 넘을 수 없습니다.");
         }
-        lockTask(taskId);
-        long id = store.addExecution(taskId, input, clock.instant());
-        return store.execution(id).orElseThrow();
+        lockTask(ownerId, taskId);
+        long id = store.addExecution(ownerId, taskId, input, clock.instant());
+        return store.execution(ownerId, id).orElseThrow();
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public List<Execution> executions(long planId) {
-        plan(planId);
-        return store.executions(planId);
+    public List<Execution> executions(long ownerId, long planId) {
+        plan(ownerId, planId);
+        return store.executions(ownerId, planId);
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public List<Review> reviews(long planId) {
-        plan(planId);
-        return store.reviews(planId);
+    public List<Review> reviews(long ownerId, long planId) {
+        plan(ownerId, planId);
+        return store.reviews(ownerId, planId);
     }
 
     @Transactional
-    public Review createReview(long planId, ReviewInput input) {
+    public Review createReview(long ownerId, long planId, ReviewInput input) {
         validateRange(input.fromDate(), input.toDate());
-        plan(planId);
-        return store.review(store.addReview(planId, input, clock.instant())).orElseThrow();
+        lockPlan(ownerId, planId);
+        return store.review(ownerId, store.addReview(ownerId, planId, input, clock.instant())).orElseThrow();
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Summary summary(long planId, LocalDate from, LocalDate to) {
+    public Summary summary(long ownerId, long planId, LocalDate from, LocalDate to) {
         validateRange(from, to);
-        plan(planId);
+        plan(ownerId, planId);
         LocalDate today = LocalDate.now(clock.withZone(SEOUL));
-        List<Task> tasks = store.tasks(planId).stream()
+        List<Task> tasks = store.tasks(ownerId, planId).stream()
             .filter(t -> (from == null || !t.dueDate().isBefore(from)) && (to == null || !t.dueDate().isAfter(to)))
             .toList();
         Set<Long> taskIds = tasks.stream().map(Task::id).collect(Collectors.toSet());
-        List<Execution> executions = store.executions(planId).stream().filter(e -> taskIds.contains(e.taskId())).toList();
+        List<Execution> executions = store.executions(ownerId, planId).stream()
+            .filter(e -> taskIds.contains(e.taskId())).toList();
         Set<Long> blockedIds = executions.stream().filter(e -> !e.blocker().isBlank())
             .map(Execution::taskId).collect(Collectors.toSet());
         List<Task> completed = tasks.stream().filter(t -> t.status() == TaskStatus.COMPLETED).toList();
@@ -192,7 +193,7 @@ public class DiaryService {
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public ExportData export() { return store.export(clock.instant(), SEOUL.getId()); }
+    public ExportData export(long ownerId) { return store.export(ownerId, clock.instant(), SEOUL.getId()); }
 
     private static List<Recommendation> recommendations(List<Task> tasks, List<Execution> executions,
                                                          List<Task> overdue, List<Task> blocked) {
@@ -230,10 +231,16 @@ public class DiaryService {
         return List.copyOf(result);
     }
 
-    private Task task(long id) { return store.task(id).orElseThrow(() -> missing("할 일을 찾을 수 없습니다.")); }
+    private Task task(long ownerId, long id) {
+        return store.task(ownerId, id).orElseThrow(() -> missing("할 일을 찾을 수 없습니다."));
+    }
 
-    private void lockTask(long id) {
-        if (!store.lockTask(id)) throw missing("할 일을 찾을 수 없습니다.");
+    private void lockPlan(long ownerId, long id) {
+        if (!store.lockPlan(ownerId, id)) throw missing("계획을 찾을 수 없습니다.");
+    }
+
+    private void lockTask(long ownerId, long id) {
+        if (!store.lockTask(ownerId, id)) throw missing("할 일을 찾을 수 없습니다.");
     }
 
     private static void checkCycle(Task task, int expected) {

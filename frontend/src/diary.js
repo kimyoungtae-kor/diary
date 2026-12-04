@@ -1,5 +1,3 @@
-export const notice = '지금은 로그인이 없어 링크를 아는 사람은 누구나 볼 수 있습니다. 남이 봐도 괜찮은 내용만 넣으세요'
-
 export const priorities = { HIGH: '높음', MEDIUM: '보통', LOW: '낮음' }
 export const tabs = [
   { id: 'plan', english: 'Plan', label: '계획', letter: 'P' },
@@ -44,21 +42,62 @@ export function minuteGap(start, end) {
   return Number.isFinite(difference) && difference >= 0 ? Math.floor(difference) : null
 }
 
-export async function call(path, method = 'GET', body) {
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message)
+    this.status = status
+  }
+}
+
+let csrf = null
+let sessionVersion = 0
+
+export function resetCsrf() {
+  csrf = null
+  sessionVersion += 1
+}
+
+function checkSession(version) {
+  if (version !== sessionVersion) throw new Error('로그인 상태가 바뀌었습니다.')
+}
+
+async function request(path, method, headers, body) {
   const response = await fetch(`/api${path}`, {
-    method,
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    method, headers, body, credentials: 'same-origin', cache: 'no-store',
   })
   if (response.status === 204) return null
   const isJson = (response.headers.get('content-type') || '').includes('json')
   const value = isJson ? await response.json() : null
-  if (!response.ok) throw new Error(value?.message || `서버 요청을 완료하지 못했습니다. (${response.status})`)
+  if (!response.ok) throw new ApiError(response.status, value?.message || `서버 요청을 완료하지 못했습니다. (${response.status})`)
   if (!isJson) {
     if (method !== 'GET') return null
     throw new Error('서버에서 데이터를 받지 못했습니다.')
   }
   return value
+}
+
+export async function call(path, method = 'GET', body) {
+  const version = sessionVersion
+  const headers = new Headers()
+  const isForm = body instanceof URLSearchParams
+  if (body !== undefined && !isForm) headers.set('Content-Type', 'application/json')
+  if (method !== 'GET') {
+    if (!csrf) {
+      const token = await request('/auth/csrf', 'GET')
+      checkSession(version)
+      if (!token?.headerName || !token?.token) throw new Error('보안 확인을 시작하지 못했습니다.')
+      csrf = token
+    }
+    headers.set(csrf.headerName, csrf.token)
+  }
+  try {
+    const value = await request(path, method, headers, body === undefined || isForm ? body : JSON.stringify(body))
+    checkSession(version)
+    return value
+  } catch (error) {
+    if (version === sessionVersion && (error.status === 401 || error.status === 403)) csrf = null
+    throw error
+  }
 }
 
 export function query(values) {

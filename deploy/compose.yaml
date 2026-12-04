@@ -11,6 +11,7 @@ services:
         condition: service_healthy
     environment:
       PDS_PORT: "4193"
+      PDS_SESSION_SECURE: "true"
       PDS_DB_URL: jdbc:mariadb://db:3306/pds_diary
       PDS_DB_USER: ${PDS_DB_USER:-pds_diary}
       PDS_DB_PASSWORD: ${PDS_DB_PASSWORD:?Set PDS_DB_PASSWORD in deploy/.env}

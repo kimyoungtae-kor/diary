@@ -1,0 +1,27 @@
+name: pds-diary-auth-local
+
+services:
+  web:
+    extends:
+      file: deploy/compose.yaml
+      service: web
+    build:
+      context: .
+    image: pds-diary-web:auth-local
+    environment:
+      PDS_SESSION_SECURE: "false"
+      PDS_SESSION_COOKIE_NAME: PDS_LOCAL_SESSION
+    ports:
+      - "127.0.0.1:${PDS_AUTH_PORT:-4197}:4193"
+
+  db:
+    extends:
+      file: compose.yaml
+      service: db
+
+networks:
+  proxy:
+  database:
+
+volumes:
+  diary-db:
