@@ -5,6 +5,7 @@ import { call as request, displayDate, displayTime, dateToUtc, kstDate, localMin
 
 const currentUrl = new URL(window.location.href)
 const initialTab = currentUrl.searchParams.get('tab')
+const defaultFilters = { q: '', status: '', priority: '', tag: '' }
 const activeTab = ref(tabs.some(tab => tab.id === initialTab) ? initialTab : 'plan')
 const selectedId = ref(currentUrl.searchParams.get('plan') || '')
 const plans = ref([])
@@ -23,7 +24,7 @@ const saving = ref(false)
 const pageError = ref('')
 const status = ref('')
 const formError = ref('')
-const filters = ref({ q: '', status: '', priority: '', tag: '' })
+const filters = ref({ ...defaultFilters })
 const reviewRange = ref({ from: '', to: '' })
 const appliedRange = ref({ from: '', to: '' })
 const reviewDraft = ref({ reflection: '', improvement: '' })
@@ -33,6 +34,7 @@ const drawer = ref(null)
 const form = ref(null)
 const modal = ref(null)
 const reviewInput = ref(null)
+const taskSearch = ref(null)
 const metricDetail = ref(null)
 const reviewReflection = ref(null)
 const account = ref(null)
@@ -47,6 +49,7 @@ let recapRequest = 0
 
 const week = computed(() => thisWeek(today.value))
 const activeSection = computed(() => tabs.find(tab => tab.id === activeTab.value))
+const hasTaskFilters = computed(() => Object.values(filters.value).some(Boolean))
 const sections = computed(() => {
   const onDay = tasks.value.filter(task => task.dueDate === selectedDay.value)
   return { due: onDay.length, done: onDay.filter(task => task.status === 'COMPLETED').length }
@@ -228,7 +231,7 @@ async function refreshWorkspace(id) {
 }
 
 function resetPlanState() {
-  filters.value = { q: '', status: '', priority: '', tag: '' }
+  filters.value = { ...defaultFilters }
   reviewDraft.value = { reflection: '', improvement: '' }
   reviewRange.value = { from: '', to: '' }
   appliedRange.value = { from: '', to: '' }
@@ -284,6 +287,11 @@ watch(filters, (_, __, onCleanup) => {
   const timer = setTimeout(loadTasks, 180)
   onCleanup(() => clearTimeout(timer))
 }, { deep: true })
+
+function clearTaskFilters() {
+  filters.value = { ...defaultFilters }
+  taskSearch.value?.focus()
+}
 
 async function applyRange() {
   if (reviewRange.value.from && reviewRange.value.to && reviewRange.value.from > reviewRange.value.to) {
@@ -502,7 +510,7 @@ onMounted(restoreAccount)
     <div class="workspace">
       <header class="workspace-head">
         <div class="mobile-brand"><span class="notebook-mark" aria-hidden="true"><i></i><i></i><i></i></span>PDS 다이어리</div>
-        <span class="header-date">{{ displayDate(today) }}<small>서울</small></span>
+        <div class="header-date"><time :datetime="today">{{ displayDate(today) }}</time><small>서울 기준</small></div>
         <a href="/api/export" class="mobile-export" download="pds-diary.json" aria-label="전체 기록 내보내기"><span class="download-mark" aria-hidden="true"></span>내보내기</a>
         <div class="workspace-account">
           <span :title="account.loginId">{{ account.loginId }}</span>
@@ -516,24 +524,30 @@ onMounted(restoreAccount)
 
       <main id="main" tabindex="-1" class="content" :aria-busy="loading">
         <section class="section-heading" aria-labelledby="view-title">
-          <div>
-            <p class="eyebrow">{{ activeSection.english }}</p>
-            <h1 id="view-title">{{ activeSection.label }}</h1>
-          </div>
-          <button class="button primary" type="button" :disabled="loading || saving" @click="openPlan()">새 계획</button>
+          <h1 id="view-title">{{ activeSection.label }}</h1>
+          <button v-if="plans.length" class="button primary" type="button" :disabled="loading || saving" @click="openPlan()">새 계획</button>
         </section>
 
-        <div class="context-strip">
-          <label v-if="plans.length" class="context-field">보고 있는 계획
+        <div v-if="plans.length" class="context-strip" :class="{ 'with-week': activeTab === 'plan' && plan }">
+          <label class="context-field">보고 있는 계획
             <select :value="selectedId" :disabled="loading || saving" @change="choosePlan($event.target.value)">
               <option v-for="entry in plans" :key="entry.id" :value="String(entry.id)">{{ entry.title }}</option>
             </select>
           </label>
-          <div v-else class="context-field"><span>이번 주</span><strong>{{ displayDate(week[0].day).slice(5) }} – {{ displayDate(week[6].day).slice(5) }}</strong></div>
-          <div class="week" aria-label="이번 주 날짜">
-            <button v-for="day in week" :key="day.day" type="button" :class="{ today: day.day === today }"
-                :aria-pressed="day.day === selectedDay" :aria-label="`${displayDate(day.day)} ${day.label}요일${day.day === today ? ' 오늘' : ''}`"
-                @click="selectedDay = day.day"><span>{{ day.label }}</span><strong>{{ Number(day.day.slice(-2)) }}</strong></button>
+          <div v-if="activeTab === 'plan' && plan" class="week-context">
+            <div class="week" role="group" aria-label="마감 진행률을 확인할 날짜">
+              <button v-for="day in week" :key="day.day" type="button" :class="{ today: day.day === today }"
+                  :aria-current="day.day === today ? 'date' : undefined" :aria-pressed="day.day === selectedDay"
+                  :aria-label="`${displayDate(day.day)} ${day.label}요일`"
+                  @click="selectedDay = day.day"><span>{{ day.label }}</span><strong>{{ Number(day.day.slice(-2)) }}</strong></button>
+            </div>
+            <div class="dated-overview">
+              <div class="dated-caption" role="status">
+                <span><time :datetime="selectedDay">{{ displayDate(selectedDay).slice(5) }}</time> 마감</span>
+                <strong>{{ sections.due ? `${sections.done} / ${sections.due} 완료` : '할 일 없음' }}</strong>
+              </div>
+              <meter v-if="sections.due" :value="sections.done" :max="sections.due" aria-label="선택한 날짜에 마감하는 할 일의 완료 수"></meter>
+            </div>
           </div>
         </div>
 
@@ -542,8 +556,7 @@ onMounted(restoreAccount)
         <section v-if="loading" class="paper state" role="status"><h2>기록을 불러오는 중</h2></section>
         <section v-else-if="!plan" class="empty-spread paper">
           <div class="empty-copy">
-            <p class="eyebrow">나의 첫 다이어리</p>
-            <h2 v-if="!pageError">이번 주에<br />무엇을 해 볼까요?</h2>
+            <h2 v-if="!pageError">이번 주에 무엇을 해 볼까요?</h2>
             <h2 v-else>다이어리를 열 수 없어요</h2>
             <p v-if="!pageError">목표 하나와 예상 시간을 적어 보세요. 실행을 기록하면 회고에서 다음 계획의 힌트를 찾을 수 있어요.</p>
             <button v-if="!pageError" class="button primary" type="button" @click="openPlan()">첫 계획 작성</button>
@@ -556,22 +569,26 @@ onMounted(restoreAccount)
         <template v-else-if="activeTab === 'plan'">
           <section class="paper plan-card">
             <div class="plan-top">
-              <div><p class="eyebrow">현재 계획</p><h2>{{ plan.title }}</h2><p class="subtle">{{ displayDate(plan.startDate) }} – {{ displayDate(plan.endDate) }}</p></div>
+              <div><h2>{{ plan.title }}</h2><p class="plan-period">{{ displayDate(plan.startDate) }} – {{ displayDate(plan.endDate) }}</p></div>
               <button class="button outline compact" type="button" @click="openPlan(plan)">계획 수정</button>
             </div>
+            <dl class="plan-details">
+              <div><dt>성공 기준</dt><dd class="plan-criteria">{{ plan.successCriteria }}</dd></div>
+              <div><dt>우선순위</dt><dd>{{ priorities[plan.priority] }}</dd></div>
+              <div><dt>총 예상 시간</dt><dd>{{ plan.estimatedMinutes }}분</dd></div>
+            </dl>
             <p v-if="plan.carriedImprovement" class="carried"><strong>이전 회고에서 가져온 개선점</strong><span>{{ plan.carriedImprovement }}</span></p>
-            <div class="dated-overview"><span>{{ displayDate(selectedDay) }}의 할 일</span><strong>{{ sections.done }} / {{ sections.due }} 완료</strong></div>
-            <div class="revision-grid">
-              <article v-for="item in [{ label: '최초 계획', value: firstRevision }, { label: '현재 계획', value: plan }]" :key="item.label" class="revision">
-                <h3>{{ item.label }}<span>버전 {{ item.value.version ?? 1 }}</span></h3>
-                <p class="revision-title">{{ item.value.title }}</p>
-                <p>{{ item.value.successCriteria }}</p>
-                <small>{{ displayDate(item.value.startDate) }} – {{ displayDate(item.value.endDate) }} · {{ priorities[item.value.priority] }} · {{ item.value.estimatedMinutes }}분</small>
-              </article>
-            </div>
-            <details v-if="revisions.length" class="revisions">
-              <summary>수정 이력 보기<small>{{ revisions.length }}개 버전</small></summary>
-              <ol><li v-for="revision in revisions" :key="revision.version">
+            <details class="revisions">
+              <summary>최초 계획과 수정 이력<small v-if="revisions.length">{{ revisions.length }}개 버전</small></summary>
+              <div class="revision-grid">
+                <article v-for="item in [{ label: '최초 계획', value: firstRevision }, { label: '현재 계획', value: plan }]" :key="item.label" class="revision">
+                  <h3>{{ item.label }}<span>버전 {{ item.value.version ?? 1 }}</span></h3>
+                  <p class="revision-title">{{ item.value.title }}</p>
+                  <p>{{ item.value.successCriteria }}</p>
+                  <small>{{ displayDate(item.value.startDate) }} – {{ displayDate(item.value.endDate) }} · {{ priorities[item.value.priority] }} · {{ item.value.estimatedMinutes }}분</small>
+                </article>
+              </div>
+              <ol v-if="revisions.length > 1"><li v-for="revision in revisions" :key="revision.version">
                 <strong>버전 {{ revision.version }} · {{ revision.title }}</strong>
                 <small>{{ displayTime(revision.createdAt) }} · {{ displayDate(revision.startDate) }} – {{ displayDate(revision.endDate) }} · {{ priorities[revision.priority] }} · {{ revision.estimatedMinutes }}분</small>
                 <p>{{ revision.successCriteria }}</p>
@@ -583,12 +600,16 @@ onMounted(restoreAccount)
             <div class="panel-heading"><div><h2>할 일</h2><p>정렬 · 마감일 빠른 순, 우선순위 높은 순, ID 오름차순</p></div>
               <button type="button" class="button primary compact" @click="openTask()">할 일 추가</button></div>
             <div class="task-filters" :aria-busy="refreshingTasks">
-              <label>할 일 검색<input v-model="filters.q" type="search" maxlength="100" placeholder="제목, 내용, 태그" /></label>
+              <label>할 일 검색<input ref="taskSearch" v-model="filters.q" type="search" maxlength="100" placeholder="제목, 내용, 태그" /></label>
               <label>상태<select v-model="filters.status"><option value="">전체</option><option value="IN_PROGRESS">진행 중</option><option value="COMPLETED">완료</option></select></label>
               <label>우선순위<select v-model="filters.priority"><option value="">전체</option><option v-for="(title, key) in priorities" :key="key" :value="key">{{ title }}</option></select></label>
               <label>태그<select v-model="filters.tag"><option value="">전체</option><option v-for="tag in tagOptions" :key="tag" :value="tag">{{ tag }}</option></select></label>
             </div>
-            <p v-if="!filteredTasks.length" class="no-results">{{ tasks.length ? '조건에 맞는 할 일이 없어요.' : '아직 할 일이 없어요. 이 계획에서 실제로 할 일을 적어 보세요.' }}</p>
+            <div v-if="hasTaskFilters" class="filter-summary">
+              <p role="status">{{ refreshingTasks ? '할 일을 찾는 중…' : `검색 결과 ${filteredTasks.length}개` }}</p>
+              <button class="button ghost compact" type="button" @click="clearTaskFilters">검색 조건 초기화</button>
+            </div>
+            <p v-if="!filteredTasks.length && !refreshingTasks" class="no-results">{{ tasks.length ? '조건에 맞는 할 일이 없어요.' : '아직 할 일이 없어요. 이 계획에서 실제로 할 일을 적어 보세요.' }}</p>
             <ul v-else class="task-list">
               <li v-for="task in filteredTasks" :key="task.id" class="task-row">
                 <div><h3>{{ task.title }}</h3><p v-if="task.notes" class="task-notes">{{ task.notes }}</p>
